@@ -1,5 +1,25 @@
-import { writeFileSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { dirname } from "path";
 import { emitKeypressEvents } from "readline";
+
+const SQUARE = {
+  Occupied: "🟩",
+  Unoccupied: "⬛",
+};
+
+interface HighScore {
+  username: string;
+  score: number;
+}
+
+const BORDER = {
+  TopLeft: "╔",
+  TopRight: "╗",
+  BottomLeft: "╚",
+  BottomRight: "╝",
+  Horizontal: "══",
+  Vertical: "║",
+};
 
 type Shape = Array<Array<number>>;
 type Board = Array<Array<number>>;
@@ -45,11 +65,16 @@ const SHAPES: Shapes = {
   ],
 };
 
+const MAX_HIGH_SCORES = 10;
+
 export interface GameConfig {
   boardSize: number;
   fps: number;
   initalSpeed: number;
+  debug?: boolean;
 }
+
+const DB_PATH = "db/db.json";
 
 export class Tetris {
   private board: Board;
@@ -62,11 +87,63 @@ export class Tetris {
   private movementSpeed = 1;
   private gameSpeed = 1;
 
+  private score: number = 0;
+  private highScore: HighScore | null = null;
+  private highScores: Array<HighScore> = [];
+
   constructor(config: GameConfig) {
     this.config = config;
 
     this.boardSize = this.config.boardSize + 2;
     this.board = this.initializeBoard();
+
+    this.loadHighScores();
+  }
+
+  private loadHighScores(): void {
+    try {
+      const dbDir = dirname(DB_PATH);
+      if (!existsSync(dbDir)) {
+        mkdirSync(dbDir, { recursive: true });
+      }
+
+      if (!existsSync(DB_PATH)) {
+        this.saveHighScores([]);
+        this.highScores = [];
+        this.highScore = null;
+        return;
+      }
+
+      const rawDb = readFileSync(DB_PATH, "utf8");
+      const highScores = JSON.parse(rawDb) as HighScore[];
+
+      const highScore: HighScore | null = highScores.reduce((acc: HighScore | null, curr) => {
+        if (acc) {
+          return acc.score > curr.score ? acc : curr;
+        } else {
+          return curr;
+        }
+      }, null);
+
+      this.highScore = highScore;
+      this.highScores = highScores;
+    } catch (error) {
+      console.warn("Warning: Could not load high scores");
+      this.highScores = [];
+      this.highScore = null;
+    }
+  }
+
+  private saveHighScores(scores: HighScore[]): void {
+    try {
+      writeFileSync(DB_PATH, JSON.stringify(scores, null, 2));
+    } catch (error) {
+      console.warn("Warning: Could not save high scores:", error);
+    }
+  }
+
+  private get isDebugMode() {
+    return this.config.debug;
   }
 
   start() {
@@ -75,17 +152,39 @@ export class Tetris {
 
     this.setupKeyBindings();
 
-    setInterval(() => {
-      if (this.canMoveDown()) {
-        this.moveDown();
-      } else {
-        this.mergeBoardAndPiece();
-        this.shape = this.getRandomShape();
-        this.coordinates = this.getInitialCoordinates(this.shape);
-      }
+    if (!this.isDebugMode) {
+      setInterval(() => this.run(), 1000 / this.config.fps);
+    }
+  }
 
-      this.printBoard();
-    }, 1000 / this.config.fps);
+  private run() {
+    if (this.canMoveDown()) {
+      this.moveDown();
+    } else {
+      this.mergeBoardAndPiece();
+      this.shape = this.getRandomShape();
+      this.coordinates = this.getInitialCoordinates(this.shape);
+
+      if (this.isGameOver()) {
+        this.handleGameOver();
+        console.log("\n💀 GAME OVER!");
+        process.exit();
+      }
+    }
+
+    this.clearScreen();
+    this.printScore();
+    this.printBoard();
+  }
+
+  private clearScreen() {
+    if (!this.isDebugMode) console.clear();
+  }
+
+  private printScore() {
+    let scoreStr = `Score: ${this.score}`;
+    if (this.highScore) scoreStr += `\t 👑 High score: ${this.highScore.username} (${this.highScore.score}) `;
+    console.log(scoreStr);
   }
 
   private printBoard() {
@@ -93,26 +192,61 @@ export class Tetris {
 
     if (this.shape && this.coordinates) this.placeShapeOnBoard(currentBoard, this.shape, this.coordinates);
 
-    let boardStr: string = "";
+    const boardStr = this.renderBoard(currentBoard);
+
+    console.log(boardStr);
+  }
+
+  private renderBoard(board: Board): string {
+    let boardStr = "";
 
     for (let i = 0; i < this.boardSize; i++) {
       for (let j = 0; j < this.boardSize; j++) {
-        if (currentBoard[i]?.[j] === 1) {
-          boardStr += "*";
-        } else {
-          boardStr += " ";
-        }
+        boardStr += this.getCellDisplay(board, i, j);
       }
       boardStr += "\n";
     }
 
-    console.clear();
-    console.log(boardStr);
+    return boardStr;
+  }
+
+  private getCellDisplay(board: Board, row: number, col: number): string {
+    if (this.isBorderCell(row, col)) {
+      return this.getBorderChar(row, col);
+    }
+
+    if (board[row]?.[col] === 1) {
+      return SQUARE.Occupied;
+    }
+
+    return SQUARE.Unoccupied;
+  }
+
+  private isBorderCell(row: number, col: number): boolean {
+    return row === 0 || row === this.boardSize - 1 || col === 0 || col === this.boardSize - 1;
+  }
+
+  private getBorderChar(row: number, col: number): string {
+    const last = this.boardSize - 1;
+
+    // Corner cases
+    if (row === 0 && col === 0) return BORDER.TopLeft;
+    if (row === 0 && col === last) return BORDER.TopRight;
+    if (row === last && col === 0) return BORDER.BottomLeft;
+    if (row === last && col === last) return BORDER.BottomRight;
+
+    // Edge cases
+    if (row === 0 || row === last) return BORDER.Horizontal;
+    if (col === 0 || col === last) return BORDER.Vertical;
+
+    // This should never happen, but return something safe
+    return BORDER.Vertical;
   }
 
   private initializeBoard(): Board {
     const board: Board = Array.from({ length: this.boardSize }, () => Array.from({ length: this.boardSize }, () => 0));
 
+    // Set up borders: top, bottom, left, right walls
     for (let i = 0; i < this.boardSize; i++) {
       const currentRow = board[i];
       if (currentRow) {
@@ -220,14 +354,7 @@ export class Tetris {
       ...currentBoard.slice(1),
     ];
 
-    // writeFileSync(
-    //   Date.now().toString() + "data.json",
-    //   JSON.stringify({
-    //     prev: this.board,
-    //     new: currentBoard,
-    //     emptyRows,
-    //   })
-    // );
+    this.score += filledRows.length * 1;
 
     this.board = !currentBoard.length ? this.initializeBoard() : currentBoard;
   }
@@ -237,9 +364,17 @@ export class Tetris {
       const currentRow = shape[i];
       if (currentRow) {
         for (let j = 0; j < currentRow.length; j++) {
-          const targetRow = board[coordinates.y + i];
-          if (targetRow) {
-            targetRow[coordinates.x + j] = currentRow[j] || this.board[coordinates.y + i]?.[coordinates.x + j] || 0;
+          if (currentRow[j] === 1) {
+            const boardY = coordinates.y + i;
+            const boardX = coordinates.x + j;
+
+            // Only place if within bounds
+            if (boardY >= 0 && boardY < this.boardSize && boardX >= 0 && boardX < this.boardSize) {
+              const targetRow = board[boardY];
+              if (targetRow) {
+                targetRow[boardX] = 1;
+              }
+            }
           }
         }
       }
@@ -251,41 +386,46 @@ export class Tetris {
   private setupKeyBindings() {
     emitKeypressEvents(process.stdin);
     process.stdin.setRawMode(true);
-    process.stdin.on("keypress", (str, key) => {
+    process.stdin.on("keypress", (_str, key) => {
+      if (!key) return;
+
+      if (key.sequence === "q" && this.isDebugMode) {
+        this.run();
+        return;
+      }
+
       if (key.sequence === "\u0003") {
         console.log("\nExiting program.");
         process.exit();
       }
 
-      if (key) {
-        switch (key.name) {
-          case "w":
-          case "up":
-            if (this.shape && this.canRotateClockwise()) this.shape = this.rotateClockwise(this.shape);
-            break;
-
-          case "a":
-          case "left":
-            if (this.canMoveLeft()) this.moveLeft();
-            break;
-
-          case "s":
-          case "down":
-            if (this.canMoveDown()) this.moveDown();
-            break;
-
-          case "d":
-          case "right":
-            if (this.canMoveRight()) this.moveRight();
-            break;
-
-          default:
-        }
-      }
-
-      if (str === "q") {
+      if (key.sequence === "\u001b") {
         console.log("\nQuitting.");
         process.exit();
+      }
+
+      switch (key.name) {
+        case "w":
+        case "up":
+          if (this.shape && this.canRotateClockwise()) this.shape = this.rotateClockwise(this.shape);
+          break;
+
+        case "a":
+        case "left":
+          if (this.canMoveLeft()) this.moveLeft();
+          break;
+
+        case "s":
+        case "down":
+          if (this.canMoveDown()) this.moveDown();
+          break;
+
+        case "d":
+        case "right":
+          if (this.canMoveRight()) this.moveRight();
+          break;
+
+        default:
       }
     });
 
@@ -293,50 +433,91 @@ export class Tetris {
   }
 
   private isGameOver() {
-    return !this.canMoveDown() && this.coordinates?.x === 0;
+    return !this.canMoveDown() && this.coordinates && this.coordinates.y <= 1;
+  }
+
+  private handleGameOver() {
+    console.log("\nGame Over!");
+    console.log(`Your final score: ${this.score}`);
+
+    const username = `Player-${this.score}`;
+
+    const newHighScore: HighScore = { username, score: this.score };
+
+    if (!this.highScore || this.score > this.highScore.score) {
+      this.highScore = newHighScore;
+      console.log("🏆 New high score!");
+    }
+
+    this.highScores.push(newHighScore);
+    this.highScores.sort((a, b) => b.score - a.score);
+
+    this.highScores = this.highScores.slice(0, MAX_HIGH_SCORES);
+
+    this.saveHighScores(this.highScores);
+
+    console.log("\nTop Scores:");
+    this.highScores.slice(0, MAX_HIGH_SCORES).forEach((score, index) => {
+      console.log(`${index + 1}. ${score.username}: ${score.score}`);
+    });
   }
 
   /* Validations */
+  private isWithinBounds(x: number, y: number): boolean {
+    return x >= 0 && x < this.boardSize && y >= 0 && y < this.boardSize;
+  }
+
   private isOverlapping(board: Board, shape: Shape, coordinates: Coordinates): boolean {
+    return !this.isValidPositionOnBoard(board, shape, coordinates);
+  }
+
+  private isValidPositionOnBoard(board: Board, shape: Shape, coordinates: Coordinates): boolean {
     for (let i = 0; i < shape.length; i++) {
       const currentRow = shape[i];
       if (currentRow) {
         for (let j = 0; j < currentRow.length; j++) {
-          const occupiedInShape = shape[i]?.[j] === 1;
-          const occupiedInBoard = board[coordinates.x + i]?.[coordinates.y + j] === 1;
-          if (occupiedInBoard && occupiedInShape) return true;
+          if (currentRow[j] === 1) {
+            const boardY = coordinates.y + i;
+            const boardX = coordinates.x + j;
+
+            // Check bounds first
+            if (!this.isWithinBounds(boardX, boardY)) {
+              return false;
+            }
+
+            // Check if occupied
+            if (board[boardY]?.[boardX] === 1) {
+              return false;
+            }
+          }
         }
       }
     }
-
-    return false;
+    return true;
   }
 
   private canMoveLeft(): boolean {
     if (!this.coordinates || !this.shape) return false;
 
-    const coordinates = structuredClone(this.coordinates);
-    coordinates.x--;
+    const newCoordinates = { y: this.coordinates.y, x: this.coordinates.x - 1 };
 
-    return !this.isOverlapping(this.board, this.shape, coordinates);
+    return !this.isOverlapping(this.board, this.shape, newCoordinates);
   }
 
   private canMoveRight(): boolean {
     if (!this.coordinates || !this.shape) return false;
 
-    const coordinates = structuredClone(this.coordinates);
-    coordinates.x++;
+    const newCoordinates = { y: this.coordinates.y, x: this.coordinates.x + 1 };
 
-    return !this.isOverlapping(this.board, this.shape, coordinates);
+    return !this.isOverlapping(this.board, this.shape, newCoordinates);
   }
 
   private canMoveDown(): boolean {
     if (!this.coordinates || !this.shape) return false;
 
-    const coordinates = structuredClone(this.coordinates);
-    coordinates.y++;
+    const newCoordinates = { y: this.coordinates.y + 1, x: this.coordinates.x };
 
-    return !this.isOverlapping(this.board, this.shape, coordinates);
+    return !this.isOverlapping(this.board, this.shape, newCoordinates);
   }
 
   private canRotateClockwise(): boolean {
